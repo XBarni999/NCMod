@@ -1,11 +1,10 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using System.Reflection;
 using BepInEx;
 using BepInEx.Configuration;
-using BepInEx.Logging;
 using HarmonyLib;
 using NuclearOption.Networking;
 using UnityEngine;
@@ -18,25 +17,24 @@ namespace NCMod
     {
         public const string PluginGuid = "ua.ncmod.nuclearoption.trainer";
         public const string PluginName = "NCMod Trainer and Cockpit Physics";
-        public const string PluginVersion = "1.2.0";
+        public const string PluginVersion = "1.3.1";
 
         private const int WindowId = 340101;
         private const CursorFlags MenuCursorFlag = (CursorFlags)(1 << 30);
-        private const float FeedLifetime = 5.0f;
-        private const int MaxFeedEntries = 8;
 
-        private static readonly object FeedLock = new object();
-        private static readonly List<FeedEntry> Feed = new List<FeedEntry>();
 
         internal static NuclearOptionTrainer Instance;
-        internal static ManualLogSource LogSource;
         internal static bool UnlimitedAmmo;
         internal static bool UnlimitedFuel;
         internal static bool CockpitPhysics;
-        internal static bool DamageFeed;
         internal static bool HideTargetMarkers;
 
         private Harmony _harmony;
+        private bool _hostEnabled;
+        internal static bool IsHost
+        {
+            get { Player player; return Instance != null && Instance.isActiveAndEnabled && TryGetLocalPlayer(out player) && player.IsServer; }
+        }
         private Rect _windowRect = new Rect(24f, 80f, 640f, 520f);
         private int _rankTarget;
         private ConfigEntry<float> _menuWidth;
@@ -51,11 +49,15 @@ namespace NCMod
         private int _pendingAirStartHeight;
         private readonly Dictionary<Rigidbody, RigidbodyInterpolation> _airStartInterpolation =
             new Dictionary<Rigidbody, RigidbodyInterpolation>();
+        private readonly Dictionary<Joint, Vector2> _airStartJoints = new Dictionary<Joint, Vector2>();
+        private readonly Dictionary<Rigidbody, bool> _airStartCollisions = new Dictionary<Rigidbody, bool>();
+        private int _settleTicks;
+        private float _nextAirStartAt;
         private float _spawnReadyAt;
         private Texture2D _panelTexture;
         private static readonly string[] MenuTabs = { "Flight", "Camera / HUD", "Funds / Rank" };
         private static readonly int[] SpawnHeights = { 500, 1000, 2000, 5000 };
-        private string _status = "Ready. Single-player or host authority required for funds/rank.";
+        private string _status = "Host controls ready.";
         private float _statusUntil;
         private bool _menuVisible;
         private HudHideMode _hudHideMode;
@@ -72,7 +74,6 @@ namespace NCMod
         private ConfigEntry<bool> _unlimitedAmmoConfig;
         private ConfigEntry<bool> _unlimitedFuelConfig;
         private ConfigEntry<bool> _cockpitPhysicsConfig;
-        private ConfigEntry<bool> _damageFeedConfig;
 
         internal ConfigEntry<float> PositionStrength;
         internal ConfigEntry<float> RotationStrength;
@@ -85,8 +86,10 @@ namespace NCMod
         private GUIStyle _windowStyle;
         private GUIStyle _headerStyle;
         private GUIStyle _smallStyle;
-        private GUIStyle _feedStyle;
-        private GUIStyle _feedShadowStyle;
+        private GUISkin _menuSkin;
+        private float _saveConfigAt;
+        private readonly Vector2[] _tabScroll = new Vector2[3];
+        private static readonly string[] AutomaticHeights = { "Off", "500 m", "1000 m", "2000 m", "5000 m" };
 
         private void Awake()
         {
@@ -97,7 +100,6 @@ namespace NCMod
             _windowRect.height = _menuHeight.Value;
             _spawnAltitude = Config.Bind("AirStart", "Altitude", 0,
                 "Automatic air start after entering a new aircraft: 0 off, or 500/1000/2000/5000 metres above local terrain.");
-            LogSource = Logger;
 
             _menuKey = Config.Bind("Keybinds", "MenuToggleKey", new KeyboardShortcut(KeyCode.Insert),
                 "Primary key used to show or hide the trainer window.");
@@ -113,8 +115,6 @@ namespace NCMod
                 "Prevent fuel consumption on the locally controlled aircraft.");
             _cockpitPhysicsConfig = Config.Bind("CockpitPhysics", "Enabled", true,
                 "Enable procedural cockpit head movement.");
-            _damageFeedConfig = Config.Bind("DamageFeed", "Enabled", true,
-                "Show vehicle-part damage and detachment messages.");
             PositionStrength = Config.Bind("CockpitPhysics", "PositionStrength", 1.0f,
                 "Head translation intensity. Recommended range: 0.25 to 2.0.");
             RotationStrength = Config.Bind("CockpitPhysics", "RotationStrength", 1.0f,
@@ -133,39 +133,81 @@ namespace NCMod
             UnlimitedAmmo = _unlimitedAmmoConfig.Value;
             UnlimitedFuel = _unlimitedFuelConfig.Value;
             CockpitPhysics = _cockpitPhysicsConfig.Value;
-            DamageFeed = _damageFeedConfig.Value;
 
-            try
-            {
-                _harmony = new Harmony(PluginGuid);
-                _harmony.PatchAll(typeof(NuclearOptionTrainer).Assembly);
-                Logger.LogInfo(PluginName + " " + PluginVersion + " loaded for Nuclear Option 0.34.x.");
-            }
-            catch (Exception ex)
-            {
-                Logger.LogError("Harmony patching failed: " + ex);
-            }
+            _harmony = new Harmony(PluginGuid);
+            Config.SaveOnConfigSet = false;
+            Config.SettingChanged += OnSettingChanged;
+            Logger.LogInfo(PluginName + " " + PluginVersion + " ready; activates only for the local server host.");
         }
+
+        private void OnSettingChanged(object sender, SettingChangedEventArgs args)
+        { _saveConfigAt = Time.unscaledTime + 0.5f; }
 
         private void OnDestroy()
         {
+            Config.SettingChanged -= OnSettingChanged;
+            if (_saveConfigAt > 0f) Config.Save();
             CursorManager.SetFlag(MenuCursorFlag, false);
-            foreach (var entry in _airStartInterpolation)
-                if (entry.Key != null) entry.Key.interpolation = entry.Value;
-            _airStartInterpolation.Clear();
+            RestoreAirStartPhysics();
             SetHudHideMode(HudHideMode.Visible);
             if (_panelTexture != null) Destroy(_panelTexture);
+            if (_menuSkin != null) Destroy(_menuSkin);
             if (_harmony != null)
             {
                 _harmony.UnpatchSelf();
             }
 
-            CockpitHeadMotion.Reset();
+            CockpitHeadMotion.ClearApplied();
             Instance = null;
+        }
+
+        private void OnDisable()
+        {
+            _menuVisible = false;
+            _hostEnabled = false;
+            _pendingAirStartAircraft = null;
+            _lastSpawnAircraft = 0;
+            _spawnReadyAt = 0f;
+            CursorManager.SetFlag(MenuCursorFlag, false);
+            RestoreAirStartPhysics();
+            SetHudHideMode(HudHideMode.Visible);
+            CockpitHeadMotion.ClearApplied();
+            if (_harmony != null) _harmony.UnpatchSelf();
         }
 
         private void Update()
         {
+            if (_saveConfigAt > 0f && Time.unscaledTime >= _saveConfigAt)
+            { Config.Save(); _saveConfigAt = 0f; }
+            bool host = IsHost;
+            if (host != _hostEnabled)
+            {
+                if (host)
+                {
+                    try { _harmony.PatchAll(typeof(NuclearOptionTrainer).Assembly); }
+                    catch (Exception ex)
+                    {
+                        _harmony.UnpatchSelf();
+                        Logger.LogError("Host activation failed: " + ex);
+                        enabled = false;
+                        return;
+                    }
+                }
+                else
+                {
+                    _menuVisible = false;
+                    CursorManager.SetFlag(MenuCursorFlag, false);
+                    _pendingAirStartAircraft = null;
+                    _lastSpawnAircraft = 0;
+                    _spawnReadyAt = 0f;
+                    RestoreAirStartPhysics();
+                    SetHudHideMode(HudHideMode.Visible);
+                    CockpitHeadMotion.ClearApplied();
+                    _harmony.UnpatchSelf();
+                }
+                _hostEnabled = host;
+            }
+            if (!host) return;
             if (_menuKey.Value.IsDown() || _alternateMenuKey.Value.IsDown())
             {
                 _menuVisible = !_menuVisible;
@@ -203,11 +245,11 @@ namespace NCMod
                 }
             }
             else _lastSpawnAircraft = 0;
-            RemoveExpiredFeedEntries();
         }
 
         private void OnGUI()
         {
+            if (!IsHost || !_menuVisible) return;
             EnsureStyles();
 
             if (_menuVisible)
@@ -215,17 +257,16 @@ namespace NCMod
                 HandleWindowResize();
                 _windowRect.width = Mathf.Clamp(_windowRect.width, Mathf.Min(440f, Screen.width), Mathf.Max(1f, Screen.width));
                 _windowRect.height = Mathf.Clamp(_windowRect.height, Mathf.Min(320f, Screen.height), Mathf.Max(1f, Screen.height));
+                GUISkin previousSkin = GUI.skin;
+                GUI.skin = _menuSkin;
                 _windowRect = GUILayout.Window(WindowId, _windowRect, DrawWindow,
-                    "NCMod • Nuclear Option 0.34", _windowStyle,
+                    "NCMod " + PluginVersion + "  |  HOST", _windowStyle,
                     GUILayout.Width(_windowRect.width), GUILayout.Height(_windowRect.height));
+                GUI.skin = previousSkin;
                 _windowRect.x = Mathf.Clamp(_windowRect.x, 0f, Mathf.Max(0f, Screen.width - _windowRect.width));
                 _windowRect.y = Mathf.Clamp(_windowRect.y, 0f, Mathf.Max(0f, Screen.height - _windowRect.height));
             }
 
-            if (DamageFeed && _hudHideMode != HudHideMode.CleanScreen)
-            {
-                DrawDamageFeed();
-            }
         }
 
         private void HandleWindowResize()
@@ -261,8 +302,16 @@ namespace NCMod
 
         private void DrawWindow(int id)
         {
-            GUILayout.Label("N C M O D   /   " + PluginVersion, _headerStyle);
-            _menuTab = GUILayout.Toolbar(_menuTab, MenuTabs, GUILayout.Height(30f));
+            GUILayout.BeginHorizontal();
+            Aircraft localAircraft;
+            bool hasAircraft = GameManager.GetLocalAircraft(out localAircraft) && localAircraft != null && !localAircraft.disabled;
+            GUILayout.Label(hasAircraft ? "HOST  |  Aircraft ready" : "HOST  |  Enter an aircraft for flight controls", _smallStyle);
+            if (GUILayout.Button("Close", GUILayout.Width(70f)))
+            { _menuVisible = false; CursorManager.SetFlag(MenuCursorFlag, false); }
+            GUILayout.EndHorizontal();
+            int tab = GUILayout.Toolbar(_menuTab, MenuTabs, GUILayout.Height(36f));
+            if (tab != _menuTab)
+            { _tabScroll[_menuTab] = _menuScroll; _menuTab = tab; _menuScroll = _tabScroll[tab]; }
             _menuScroll = GUILayout.BeginScrollView(_menuScroll, GUILayout.Height(Mathf.Max(100f, _windowRect.height - 150f)), GUILayout.ExpandWidth(true));
             if (_menuTab == 2)
             {
@@ -309,17 +358,17 @@ namespace NCMod
             if (_menuTab == 0)
             {
                 GUILayout.Label("AIR START", _headerStyle);
-                GUILayout.Label("Height above local terrain · speed matched to your airframe", _smallStyle);
+                GUILayout.Label("Height above terrain · preserves attitude and airborne speed", _smallStyle);
+                GUI.enabled = hasAircraft && _settleTicks == 0 && Time.unscaledTime >= _nextAirStartAt;
                 GUILayout.BeginHorizontal();
                 foreach (int height in SpawnHeights)
                     if (GUILayout.Button(height + " m", GUILayout.Height(30f))) AirStart(height);
                 GUILayout.EndHorizontal();
-                GUILayout.Label("On next aircraft spawn: " + (_spawnAltitude.Value == 0 ? "Off" : _spawnAltitude.Value + " m"), _smallStyle);
-                GUILayout.BeginHorizontal();
-                if (GUILayout.Button("Off")) _spawnAltitude.Value = 0;
-                foreach (int height in SpawnHeights)
-                    if (GUILayout.Button(height.ToString())) _spawnAltitude.Value = height;
-                GUILayout.EndHorizontal();
+                GUI.enabled = true;
+                GUILayout.Label("Automatic air start for each new aircraft", _smallStyle);
+                int automatic = Array.IndexOf(SpawnHeights, _spawnAltitude.Value) + 1;
+                int selected = GUILayout.Toolbar(automatic, AutomaticHeights, GUILayout.Height(32f));
+                if (selected != automatic) _spawnAltitude.Value = selected == 0 ? 0 : SpawnHeights[selected - 1];
                 GUILayout.Space(10f);
                 GUILayout.Label("FLIGHT", _headerStyle);
                 SetToggle(ref UnlimitedAmmo, _unlimitedAmmoConfig, "Unlimited ammo");
@@ -328,7 +377,6 @@ namespace NCMod
             if (_menuTab == 1)
             {
                 SetToggle(ref CockpitPhysics, _cockpitPhysicsConfig, "Dynamic cockpit head physics");
-                SetToggle(ref DamageFeed, _damageFeedConfig, "Combat / damage feed");
 
                 bool cleanScreen = GUILayout.Toggle(_hudHideMode == HudHideMode.CleanScreen,
                     "Clean screen (keep cockpit displays)  [" + _interfaceToggleKey.Value + "]");
@@ -351,6 +399,16 @@ namespace NCMod
                     PositionStrength.Value = cameraIntensity;
                     RotationStrength.Value = cameraIntensity;
                 }
+                GUILayout.Label("Shake: " + ShakeStrength.Value.ToString("0.00", CultureInfo.InvariantCulture), _smallStyle);
+                float shake = GUILayout.HorizontalSlider(ShakeStrength.Value, 0f, 2f);
+                if (Math.Abs(shake - ShakeStrength.Value) > 0.001f) ShakeStrength.Value = shake;
+                if (GUILayout.Button("Reset camera settings"))
+                {
+                    PositionStrength.Value = RotationStrength.Value = ShakeStrength.Value = 1f;
+                    SonicBoomShakeStrength.Value = 1f; SonicBoomVolumeMultiplier.Value = 1.8f;
+                    MaxPositionOffset.Value = 0.115f; MaxRotationOffset.Value = 8f;
+                    CockpitHeadMotion.Reset();
+                }
 
             }
             GUILayout.EndScrollView();
@@ -370,12 +428,15 @@ namespace NCMod
             GUI.DragWindow(new Rect(0f, 0f, _windowRect.width, 28f));
         }
 
-        private void FixedUpdate()
+        // Called before the game samples positions/velocities for its aerodynamic jobs.
+        internal void ProcessAirStart()
         {
-            // Restore interpolation only after the relocated assembly has simulated once.
-            foreach (var entry in _airStartInterpolation)
-                if (entry.Key != null) entry.Key.interpolation = entry.Value;
-            _airStartInterpolation.Clear();
+            if (!IsHost) { _pendingAirStartAircraft = null; RestoreAirStartPhysics(); return; }
+            // Discard cached ground contact for one simulation step only.
+            foreach (var entry in _airStartCollisions)
+                if (entry.Key != null) entry.Key.detectCollisions = entry.Value;
+            _airStartCollisions.Clear();
+            if (_settleTicks > 0 && --_settleTicks == 0) RestoreAirStartPhysics();
             if (_pendingAirStartAircraft == null) return;
             Aircraft requested = _pendingAirStartAircraft;
             int altitude = _pendingAirStartHeight;
@@ -385,6 +446,7 @@ namespace NCMod
             try { ExecuteAirStart(altitude); }
             catch (Exception ex)
             {
+                RestoreAirStartPhysics();
                 ShowStatus("Air start failed; see BepInEx log.");
                 Logger.LogError(ex);
             }
@@ -392,12 +454,34 @@ namespace NCMod
 
         private void AirStart(int altitude)
         {
+            if (Array.IndexOf(SpawnHeights, altitude) < 0) return;
+            if (_settleTicks > 0 || Time.unscaledTime < _nextAirStartAt)
+            { ShowStatus("Air start settling; please wait."); return; }
             Player player;
             if (!TryGetAuthoritativePlayer(out player)) return;
             Aircraft aircraft;
             if (!GameManager.GetLocalAircraft(out aircraft) || aircraft == null) return;
             _pendingAirStartAircraft = aircraft;
             _pendingAirStartHeight = altitude;
+        }
+
+        private void RestoreAirStartPhysics()
+        {
+            foreach (var entry in _airStartCollisions)
+                if (entry.Key != null) entry.Key.detectCollisions = entry.Value;
+            _airStartCollisions.Clear();
+            foreach (var entry in _airStartJoints)
+                if (entry.Key != null)
+                {
+                    // Retain any reduction caused by real damage during the transition.
+                    entry.Key.breakForce = Mathf.Min(entry.Value.x, entry.Key.breakForce);
+                    entry.Key.breakTorque = Mathf.Min(entry.Value.y, entry.Key.breakTorque);
+                }
+            _airStartJoints.Clear();
+            foreach (var entry in _airStartInterpolation)
+                if (entry.Key != null) entry.Key.interpolation = entry.Value;
+            _airStartInterpolation.Clear();
+            _settleTicks = 0;
         }
 
         private void ExecuteAirStart(int altitude)
@@ -411,7 +495,7 @@ namespace NCMod
             if (forward.sqrMagnitude < 0.5f) forward = Vector3.forward;
             Vector3 target = aircraft.transform.position;
             RaycastHit hit;
-            float terrainY = Datum.origin.position.y;
+            float terrainY = Datum.LocalSeaY;
             if (Physics.Raycast(target + Vector3.up * 20000f, Vector3.down, out hit, 40000f, (int)PhysicsLayers.StaticsMask | (int)PhysicsLayers.ShipsMask))
                 terrainY = Mathf.Max(terrainY, hit.point.y);
             target.y = terrainY + altitude;
@@ -423,6 +507,18 @@ namespace NCMod
                 speed = Mathf.Max(speed, Mathf.Max(parameters.takeoffSpeed, parameters.approachSpeed) * 1.35f);
             if (parameters != null && parameters.maxSpeed > 1f)
                 speed = Mathf.Min(speed, parameters.maxSpeed * 0.8f);
+            // In flight, move vertically without changing attitude or airspeed.
+            // A ground start adds the same launch velocity to each body.
+            Vector3 translation = Vector3.up * (target.y - aircraft.rb.position.y);
+            Vector3 velocityDelta = Vector3.zero;
+            bool groundStart = aircraft.radarAlt < 8f;
+            if (groundStart)
+            {
+                Vector3 currentVelocity = aircraft.rb.velocity;
+                Vector3 launchVelocity = forward * Mathf.Max(speed, Vector3.Dot(currentVelocity, forward));
+                velocityDelta = launchVelocity - currentVelocity;
+            }
+
             // AeroPart.CreateRB unparents jointed parts. Transform children alone are incomplete.
             var bodySet = new HashSet<Rigidbody> { aircraft.rb };
             foreach (UnitPart part in aircraft.partLookup)
@@ -434,54 +530,84 @@ namespace NCMod
             }
             foreach (Rigidbody child in aircraft.GetComponentsInChildren<Rigidbody>(true))
                 bodySet.Add(child);
-            // Do not stretch a joint to a different unit, e.g. an externally slung load.
-            foreach (Rigidbody body in bodySet)
+            // Include connected aircraft bodies even when no longer parented to the root.
+            var pendingBodies = new Queue<Rigidbody>(bodySet);
+            while (pendingBodies.Count > 0)
+            {
+                Rigidbody body = pendingBodies.Dequeue();
+                UnitPart owner = body.GetComponentInParent<UnitPart>();
+                if (owner != null && (owner.parentUnit != aircraft || owner.IsDetached()))
+                { ShowStatus("Release detached or external loads before air start."); return; }
                 foreach (Joint joint in body.GetComponents<Joint>())
-                    if (joint.connectedBody != null && !bodySet.Contains(joint.connectedBody))
+                {
+                    Rigidbody connected = joint.connectedBody;
+                    if (connected == null)
+                    { ShowStatus("Release the world-anchored connection before air start."); return; }
+                    if (bodySet.Contains(connected)) continue;
+                    UnitPart connectedPart = connected.GetComponentInParent<UnitPart>();
+                    if (connectedPart == null || connectedPart.parentUnit != aircraft || connectedPart.IsDetached())
                     { ShowStatus("Release the externally connected load before air start."); return; }
+                    bodySet.Add(connected);
+                    pendingBodies.Enqueue(connected);
+                }
+            }
 
-            Quaternion rotation = Quaternion.LookRotation(forward, Vector3.up);
-            Vector3 origin = aircraft.rb.position;
-            Quaternion delta = rotation * Quaternion.Inverse(aircraft.rb.rotation);
             Rigidbody[] bodies = bodySet.ToArray();
             Vector3[] positions = new Vector3[bodies.Length];
-            Quaternion[] rotations = new Quaternion[bodies.Length];
+            Vector3[] velocities = new Vector3[bodies.Length];
             // Snapshot every body's physics pose before moving any transform.
             for (int i = 0; i < bodies.Length; i++)
             {
-                positions[i] = target + delta * (bodies[i].position - origin);
-                rotations[i] = delta * bodies[i].rotation;
+                positions[i] = bodies[i].position + translation;
+                velocities[i] = bodies[i].velocity + velocityDelta;
                 _airStartInterpolation.Add(bodies[i], bodies[i].interpolation);
                 bodies[i].interpolation = RigidbodyInterpolation.None;
+                _airStartCollisions.Add(bodies[i], bodies[i].detectCollisions);
+                bodies[i].detectCollisions = false;
+                foreach (Joint joint in bodies[i].GetComponents<Joint>())
+                {
+                    _airStartJoints.Add(joint, new Vector2(joint.breakForce, joint.breakTorque));
+                    joint.breakForce = float.PositiveInfinity;
+                    joint.breakTorque = float.PositiveInfinity;
+                }
             }
-            aircraft.transform.SetPositionAndRotation(target, rotation);
+            _settleTicks = 3;
+            _nextAirStartAt = Time.unscaledTime + 1f;
+            aircraft.transform.position += translation;
             for (int i = 0; i < bodies.Length; i++)
             {
-                bodies[i].position = positions[i]; bodies[i].rotation = rotations[i];
-                bodies[i].velocity = forward * speed; bodies[i].angularVelocity = Vector3.zero;
+                bodies[i].position = positions[i];
+                if (!bodies[i].isKinematic)
+                {
+                    if (groundStart) bodies[i].velocity = velocities[i];
+                    bodies[i].WakeUp();
+                }
             }
             Logger.LogInfo("Air start relocated " + bodies.Length + " bodies from " + aircraft.partLookup.Count + " registered parts.");
-            aircraft.GetInputs().throttle = rotor ? 0.65f : 0.75f;
-            aircraft.NetworkIgnition = true;
-            aircraft.GetInputs().brake = 0f;
-            aircraft.SetGear(false);
-            // Pilot_OnAeroInputsApplied has its own velocity history and inflicts
-            // lethal damage above 20 G. A teleport changes the baseline, not acceleration.
-            aircraft.velocityPrev = forward * speed;
+            if (groundStart)
+            {
+                aircraft.GetInputs().throttle = rotor ? 0.65f : 0.75f;
+                aircraft.NetworkIgnition = true;
+                aircraft.GetInputs().brake = 0f;
+            }
+            // Match each acceleration baseline to the actual body sampled by the game.
+            aircraft.velocityPrev = aircraft.CockpitRB().velocity;
             aircraft.accel = Vector3.zero;
             aircraft.gForce = 0f;
+            aircraft.speed = aircraft.velocityPrev.magnitude;
             if (aircraft.pilots != null)
                 foreach (Pilot pilot in aircraft.pilots)
                 {
                     if (pilot == null || pilot.dead || pilot.ejected) continue;
-                    pilot.velocityPrev = forward * speed;
+                    Rigidbody pilotBody = pilot.GetUnitPart()?.rb;
+                    pilot.velocityPrev = pilotBody != null ? pilotBody.velocity : Vector3.zero;
                     pilot.accel = Vector3.zero;
                     pilot.gForce = 0f;
                 }
             Physics.SyncTransforms();
             aircraft.CheckRadarAlt();
             CockpitHeadMotion.Reset();
-            ShowStatus("Air start: " + altitude + " m AGL / " + (speed * 3.6f).ToString("0") + " km/h.");
+            ShowStatus("Air start: " + altitude + " m AGL / " + (aircraft.speed * 3.6f).ToString("0") + " km/h.");
         }
 
         private void SetToggle(ref bool runtimeValue, ConfigEntry<bool> config, string label)
@@ -697,6 +823,10 @@ namespace NCMod
             }
         }
 
+        private static readonly FieldInfo HudIconLayer = AccessTools.Field(typeof(CombatHUD), "iconLayer");
+        private static readonly FieldInfo HudTargetArrow = AccessTools.Field(typeof(CombatHUD), "targetArrow");
+        private static readonly FieldInfo HudTargetDesignator = AccessTools.Field(typeof(CombatHUD), "targetDesignator");
+
         private void CaptureAndHideTargetMarkers()
         {
             CombatHUD[] huds;
@@ -707,9 +837,9 @@ namespace NCMod
                 return;
             }
 
-            FieldInfo iconLayerField = AccessTools.Field(typeof(CombatHUD), "iconLayer");
-            FieldInfo targetArrowField = AccessTools.Field(typeof(CombatHUD), "targetArrow");
-            FieldInfo targetDesignatorField = AccessTools.Field(typeof(CombatHUD), "targetDesignator");
+            FieldInfo iconLayerField = HudIconLayer;
+            FieldInfo targetArrowField = HudTargetArrow;
+            FieldInfo targetDesignatorField = HudTargetDesignator;
             for (int i = 0; i < huds.Length; i++)
             {
                 CombatHUD hud = huds[i];
@@ -742,203 +872,6 @@ namespace NCMod
         }
 
 
-        internal static void AddDamageMessage(UnitPart part, float oldHealth, float newHealth, bool detached)
-        {
-            if (!DamageFeed || part == null || !IsPlayerResponsibleForDamage(part))
-            {
-                return;
-            }
-
-            try
-            {
-                string vehicle = GetVehicleName(part);
-                string partName = CleanObjectName(part.name);
-                float damage = Mathf.Max(0f, oldHealth - newHealth);
-                string message;
-                Color color;
-
-                if (detached)
-                {
-                    message = vehicle + " • " + partName + " DESTROYED";
-                    color = new Color(1f, 0.30f, 0.22f, 1f);
-                }
-                else if (newHealth <= 0f && oldHealth > 0f)
-                {
-                    message = vehicle + " • " + partName + " DISABLED";
-                    color = new Color(1f, 0.48f, 0.20f, 1f);
-                }
-                else
-                {
-                    message = vehicle + " • " + partName + " hit  -" + damage.ToString("0.0", CultureInfo.InvariantCulture);
-                    color = new Color(1f, 0.86f, 0.35f, 1f);
-                }
-
-                AddOrMergeFeed(message, vehicle + "|" + partName + "|" + detached, color);
-            }
-            catch (Exception ex)
-            {
-                if (LogSource != null)
-                {
-                    LogSource.LogDebug("Damage-feed event ignored: " + ex.Message);
-                }
-            }
-        }
-
-        private static string GetVehicleName(UnitPart part)
-        {
-            Unit unit = GetParentUnit(part);
-            if (unit == null)
-            {
-                return "Vehicle";
-            }
-
-            FieldInfo nameField = AccessTools.Field(typeof(Unit), "unitName");
-            string unitName = nameField == null ? null : nameField.GetValue(unit) as string;
-            if (string.IsNullOrEmpty(unitName))
-            {
-                unitName = unit.name;
-            }
-            return CleanObjectName(unitName);
-        }
-
-        private static Unit GetParentUnit(UnitPart part)
-        {
-            FieldInfo parentField = AccessTools.Field(typeof(UnitPart), "parentUnit");
-            return parentField == null || part == null ? null : parentField.GetValue(part) as Unit;
-        }
-
-        private static bool IsPlayerResponsibleForDamage(UnitPart part)
-        {
-            Unit victim = GetParentUnit(part);
-            if (victim == null) return false;
-            Aircraft victimAircraft = victim as Aircraft;
-            if (victimAircraft != null && GameManager.IsLocalAircraft(victimAircraft)) return false;
-
-            // Unit records the most recent damage source in v0.34. Resolve common owner/source
-            // chains so guns, missiles and their launch aircraft all identify the local player.
-            object source = ReadMember(victim, "lastDamagedBy") ?? ReadMember(victim, "damagedBy");
-            return ResolvesToLocalAircraft(source, 0, new HashSet<int>());
-        }
-
-        private static bool ResolvesToLocalAircraft(object source, int depth, HashSet<int> visited)
-        {
-            if (source == null || depth > 5) return false;
-            UnityEngine.Object unityObject = source as UnityEngine.Object;
-            if (unityObject != null && !visited.Add(unityObject.GetInstanceID())) return false;
-
-            Aircraft aircraft = source as Aircraft;
-            if (aircraft != null) return GameManager.IsLocalAircraft(aircraft);
-            Component component = source as Component;
-            if (component != null)
-            {
-                Aircraft parentAircraft = component.GetComponentInParent<Aircraft>();
-                if (parentAircraft != null && GameManager.IsLocalAircraft(parentAircraft)) return true;
-            }
-
-            string[] links = { "owner", "attacker", "attachedUnit", "sourceUnit", "unit", "aircraft", "launcher", "firedBy" };
-            for (int i = 0; i < links.Length; i++)
-            {
-                object next = ReadMember(source, links[i]);
-                if (next != null && !ReferenceEquals(next, source) && ResolvesToLocalAircraft(next, depth + 1, visited))
-                    return true;
-            }
-            return false;
-        }
-
-        private static object ReadMember(object instance, string name)
-        {
-            if (instance == null) return null;
-            Type type = instance.GetType();
-            try
-            {
-                FieldInfo field = AccessTools.Field(type, name);
-                if (field != null) return field.GetValue(instance);
-                PropertyInfo property = AccessTools.Property(type, name);
-                return property != null && property.CanRead ? property.GetValue(instance, null) : null;
-            }
-            catch { return null; }
-        }
-
-        private static string CleanObjectName(string value)
-        {
-            if (string.IsNullOrEmpty(value))
-            {
-                return "Part";
-            }
-
-            return value.Replace("(Clone)", string.Empty).Replace('_', ' ').Trim();
-        }
-
-        private static void AddOrMergeFeed(string text, string key, Color color)
-        {
-            lock (FeedLock)
-            {
-                float now = Time.unscaledTime;
-                FeedEntry existing = Feed.FirstOrDefault(e => e.Key == key && now - e.LastUpdate < 0.22f);
-                if (existing != null)
-                {
-                    existing.Text = text;
-                    existing.Created = now;
-                    existing.LastUpdate = now;
-                    existing.Color = color;
-                    return;
-                }
-
-                Feed.Insert(0, new FeedEntry
-                {
-                    Text = text,
-                    Key = key,
-                    Color = color,
-                    Created = now,
-                    LastUpdate = now
-                });
-
-                if (Feed.Count > MaxFeedEntries)
-                {
-                    Feed.RemoveRange(MaxFeedEntries, Feed.Count - MaxFeedEntries);
-                }
-            }
-        }
-
-        private static void RemoveExpiredFeedEntries()
-        {
-            lock (FeedLock)
-            {
-                float now = Time.unscaledTime;
-                Feed.RemoveAll(e => now - e.Created > FeedLifetime);
-            }
-        }
-
-        private void DrawDamageFeed()
-        {
-            FeedEntry[] entries;
-            lock (FeedLock)
-            {
-                entries = Feed.ToArray();
-            }
-
-            float width = Mathf.Min(520f, Screen.width * 0.42f);
-            float x = Screen.width - width - 24f;
-            float y = 28f;
-            float now = Time.unscaledTime;
-
-            for (int i = 0; i < entries.Length; i++)
-            {
-                FeedEntry entry = entries[i];
-                float age = now - entry.Created;
-                float alpha = (age < FeedLifetime - 1.25f ? 1f : Mathf.Clamp01((FeedLifetime - age) / 1.25f)) * 0.62f;
-                Color color = entry.Color;
-                color.a *= alpha;
-                Color shadow = new Color(0f, 0f, 0f, 0.45f * alpha);
-
-                _feedShadowStyle.normal.textColor = shadow;
-                GUI.Label(new Rect(x + 1f, y + 1f, width, 24f), entry.Text, _feedShadowStyle);
-                _feedStyle.normal.textColor = color;
-                GUI.Label(new Rect(x, y, width, 24f), entry.Text, _feedStyle);
-                y += 22f;
-            }
-        }
-
         private void EnsureStyles()
         {
             if (_windowStyle != null)
@@ -949,6 +882,11 @@ namespace NCMod
             _panelTexture = new Texture2D(1, 1);
             _panelTexture.SetPixel(0, 0, new Color(0.055f, 0.075f, 0.10f, 0.97f));
             _panelTexture.Apply();
+            _menuSkin = Instantiate(GUI.skin);
+            _menuSkin.button.fontSize = 13;
+            _menuSkin.button.padding = new RectOffset(10, 10, 7, 7);
+            _menuSkin.toggle.fontSize = 14;
+            _menuSkin.toggle.padding = new RectOffset(22, 6, 7, 7);
             _windowStyle = new GUIStyle(GUI.skin.window)
             {
                 padding = new RectOffset(16, 16, 28, 16),
@@ -958,33 +896,16 @@ namespace NCMod
             };
             _headerStyle = new GUIStyle(GUI.skin.label)
             {
-                fontSize = 11,
+                fontSize = 13,
                 fontStyle = FontStyle.Bold,
                 normal = { textColor = new Color(0.45f, 0.82f, 1f, 1f) }
             };
             _smallStyle = new GUIStyle(GUI.skin.label)
             {
-                fontSize = 11,
+                fontSize = 13,
                 wordWrap = true,
                 normal = { textColor = new Color(0.82f, 0.85f, 0.88f, 1f) }
             };
-            _feedStyle = new GUIStyle(GUI.skin.label)
-            {
-                alignment = TextAnchor.UpperRight,
-                fontSize = 14,
-                fontStyle = FontStyle.Bold,
-                clipping = TextClipping.Clip
-            };
-            _feedShadowStyle = new GUIStyle(_feedStyle);
-        }
-
-        private sealed class FeedEntry
-        {
-            public string Text;
-            public string Key;
-            public Color Color;
-            public float Created;
-            public float LastUpdate;
         }
 
         private sealed class CanvasRestoreState
@@ -1007,6 +928,15 @@ namespace NCMod
         }
     }
 
+    [HarmonyPatch(typeof(NuclearOption.Jobs.JobManager), "FixedUpdateEarly")]
+    internal static class AirStartBeforeJobsPatch
+    {
+        private static void Prefix()
+        {
+            if (NuclearOptionTrainer.Instance != null) NuclearOptionTrainer.Instance.ProcessAirStart();
+        }
+    }
+
     [HarmonyPatch(typeof(HUDUnitMarker), "UpdateVisibility")]
     internal static class HUDUnitMarkerVisibilityPatch
     {
@@ -1014,7 +944,7 @@ namespace NCMod
 
         private static void Postfix(HUDUnitMarker __instance)
         {
-            if (!NuclearOptionTrainer.HideTargetMarkers || __instance == null || ImageField == null) return;
+            if (!NuclearOptionTrainer.IsHost || !NuclearOptionTrainer.HideTargetMarkers || __instance == null || ImageField == null) return;
             Behaviour image = ImageField.GetValue(__instance) as Behaviour;
             if (image != null) image.enabled = false;
         }
@@ -1025,7 +955,7 @@ namespace NCMod
     {
         private static void Prefix(ref bool value)
         {
-            if (NuclearOptionTrainer.HideTargetMarkers) value = false;
+            if (NuclearOptionTrainer.IsHost && NuclearOptionTrainer.HideTargetMarkers) value = false;
         }
     }
 
@@ -1038,7 +968,7 @@ namespace NCMod
 
         private static void Postfix(CombatHUD __instance)
         {
-            if (!NuclearOptionTrainer.HideTargetMarkers || __instance == null) return;
+            if (!NuclearOptionTrainer.IsHost || !NuclearOptionTrainer.HideTargetMarkers || __instance == null) return;
             SetInactive(IconLayerField == null ? null : IconLayerField.GetValue(__instance) as Component);
             SetInactive(TargetArrowField == null ? null : TargetArrowField.GetValue(__instance) as Component);
             SetInactive(TargetDesignatorField == null ? null : TargetDesignatorField.GetValue(__instance) as Component);
@@ -1047,84 +977,6 @@ namespace NCMod
         private static void SetInactive(Component component)
         {
             if (component != null && component.gameObject.activeSelf) component.gameObject.SetActive(false);
-        }
-    }
-
-    internal struct PartDamageState
-    {
-        public float Health;
-        public bool Detached;
-    }
-
-    [HarmonyPatch(typeof(UnitPart), "ApplyDamage")]
-    internal static class UnitPartApplyDamagePatch
-    {
-        private static readonly FieldInfo HitPointsField = AccessTools.Field(typeof(UnitPart), "hitPoints");
-        private static readonly FieldInfo DetachedField = AccessTools.Field(typeof(UnitPart), "detachedFromUnit");
-
-        private static void Prefix(UnitPart __instance, out PartDamageState __state)
-        {
-            __state = new PartDamageState
-            {
-                Health = ReadFloat(HitPointsField, __instance),
-                Detached = ReadBool(DetachedField, __instance)
-            };
-        }
-
-        private static void Postfix(UnitPart __instance, PartDamageState __state)
-        {
-            float health = ReadFloat(HitPointsField, __instance);
-            bool detached = ReadBool(DetachedField, __instance);
-            if (health < __state.Health - 0.001f)
-            {
-                NuclearOptionTrainer.AddDamageMessage(__instance, __state.Health, health,
-                    detached && !__state.Detached);
-            }
-        }
-
-        internal static float ReadFloat(FieldInfo field, object instance)
-        {
-            if (field == null || instance == null)
-            {
-                return 0f;
-            }
-            object value = field.GetValue(instance);
-            return value is float ? (float)value : 0f;
-        }
-
-        internal static bool ReadBool(FieldInfo field, object instance)
-        {
-            if (field == null || instance == null)
-            {
-                return false;
-            }
-            object value = field.GetValue(instance);
-            return value is bool && (bool)value;
-        }
-    }
-
-    [HarmonyPatch(typeof(UnitPart), "Detach")]
-    internal static class UnitPartDetachPatch
-    {
-        private static readonly FieldInfo HitPointsField = AccessTools.Field(typeof(UnitPart), "hitPoints");
-        private static readonly FieldInfo DetachedField = AccessTools.Field(typeof(UnitPart), "detachedFromUnit");
-
-        private static void Prefix(UnitPart __instance, out PartDamageState __state)
-        {
-            __state = new PartDamageState
-            {
-                Health = UnitPartApplyDamagePatch.ReadFloat(HitPointsField, __instance),
-                Detached = UnitPartApplyDamagePatch.ReadBool(DetachedField, __instance)
-            };
-        }
-
-        private static void Postfix(UnitPart __instance, PartDamageState __state)
-        {
-            bool detached = UnitPartApplyDamagePatch.ReadBool(DetachedField, __instance);
-            if (!__state.Detached && detached)
-            {
-                NuclearOptionTrainer.AddDamageMessage(__instance, __state.Health, __state.Health, true);
-            }
         }
     }
 
@@ -1180,7 +1032,7 @@ namespace NCMod
         {
             __state = -1;
             Weapon weapon = __instance as Weapon;
-            if (!NuclearOptionTrainer.UnlimitedAmmo || !IsLocalWeapon(weapon) || AmmoField == null)
+            if (!NuclearOptionTrainer.IsHost || !NuclearOptionTrainer.UnlimitedAmmo || !IsLocalWeapon(weapon) || AmmoField == null)
             {
                 return;
             }
@@ -1194,7 +1046,7 @@ namespace NCMod
 
         private static void Postfix(object __instance, int __state)
         {
-            if (__state < 0 || !NuclearOptionTrainer.UnlimitedAmmo || AmmoField == null)
+            if (__state < 0 || !NuclearOptionTrainer.IsHost || !NuclearOptionTrainer.UnlimitedAmmo || AmmoField == null)
             {
                 return;
             }
@@ -1230,7 +1082,7 @@ namespace NCMod
     {
         private static bool Prefix(Aircraft __instance, ref bool __result)
         {
-            if (!NuclearOptionTrainer.UnlimitedFuel || __instance == null || !GameManager.IsLocalAircraft(__instance))
+            if (!NuclearOptionTrainer.IsHost || !NuclearOptionTrainer.UnlimitedFuel || __instance == null || !GameManager.IsLocalAircraft(__instance))
             {
                 return true;
             }
@@ -1249,7 +1101,7 @@ namespace NCMod
         }
         private static void Postfix(CameraCockpitState __instance, CameraStateManager cam)
         {
-            if (!NuclearOptionTrainer.CockpitPhysics)
+            if (!NuclearOptionTrainer.IsHost || !NuclearOptionTrainer.CockpitPhysics)
             {
                 CockpitHeadMotion.Reset();
                 return;
@@ -1274,7 +1126,7 @@ namespace NCMod
         private static void Postfix(CameraStateManager cam, float __state,
             ref float ___lowFreqShake, ref Vector3 ___camRelativePos, ref Vector3 ___camRelativeVel, ref float ___antiSlump)
         {
-            if (!NuclearOptionTrainer.CockpitPhysics || cam == null || !GameManager.GetLocalAircraft(out Aircraft aircraft) || cam.followingUnit != aircraft) return;
+            if (!NuclearOptionTrainer.IsHost || !NuclearOptionTrainer.CockpitPhysics || cam == null || !GameManager.GetLocalAircraft(out Aircraft aircraft) || cam.followingUnit != aircraft) return;
             ___camRelativePos = Vector3.zero; ___camRelativeVel = Vector3.zero; ___antiSlump = 0f;
             ___lowFreqShake = Mathf.Lerp(__state, 0f, 5f * Time.fixedDeltaTime);
             cam.cockpitRattle.volume = ___lowFreqShake;
@@ -1286,6 +1138,18 @@ namespace NCMod
         private static Quaternion _appliedRotation = Quaternion.identity;
         private static Vector3 _appliedPosition;
         private static Transform _appliedTransform;
+        internal static void ClearApplied()
+        {
+            if (_appliedTransform != null)
+            {
+                _appliedTransform.localRotation *= Quaternion.Inverse(_appliedRotation);
+                _appliedTransform.localPosition -= _appliedPosition;
+            }
+            _appliedRotation = Quaternion.identity;
+            _appliedPosition = Vector3.zero;
+            _appliedTransform = null;
+            Reset();
+        }
         internal static void RemoveApplied(CameraStateManager cam)
         {
             if (cam != null && _appliedTransform == cam.transform)
@@ -1544,7 +1408,7 @@ namespace NCMod
     {
         private static void Prefix(AudioClip clip, ref float volumeScale)
         {
-            if (clip == null || NuclearOptionTrainer.Instance == null)
+            if (!NuclearOptionTrainer.IsHost || clip == null || NuclearOptionTrainer.Instance == null)
             {
                 return;
             }

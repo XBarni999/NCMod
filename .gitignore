@@ -43,3 +43,7 @@ Recordings/
 *.userosv
 *.suo
 Thumbs.db
+
+# Local inspection only: never publish decompiled game code
+verification/
+dist/
